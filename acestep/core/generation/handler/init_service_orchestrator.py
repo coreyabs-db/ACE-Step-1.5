@@ -1,12 +1,21 @@
 """Top-level initialization orchestration for the handler."""
 
+import logging
 import os
+import time
 import traceback
 from pathlib import Path
 from typing import Optional, Tuple
 
 import torch
 from loguru import logger
+
+_root_log = logging.getLogger()
+
+
+def _t(label):
+    """Emit a timing marker via the root logger (shows in serving logs)."""
+    _root_log.warning("[TIMING:orchestrator] %s at %.3f", label, time.time())
 
 from acestep import gpu_config
 
@@ -118,11 +127,14 @@ class InitServiceOrchestratorMixin:
             checkpoint_dir = os.path.join(base_root, "checkpoints")
             checkpoint_path = Path(checkpoint_dir)
 
+            _t("_ensure_models_present START")
+            _t0 = time.time()
             precheck_failure = self._ensure_models_present(
                 checkpoint_path=checkpoint_path,
                 config_path=config_path,
                 prefer_source=prefer_source,
             )
+            _t("_ensure_models_present DONE (%.1fs)" % (time.time() - _t0))
             if precheck_failure is not None:
                 self.model = None
                 self.vae = None
@@ -132,9 +144,14 @@ class InitServiceOrchestratorMixin:
                 self.silence_latent = None
                 return precheck_failure
 
+            _t("_sync_model_code_if_needed START")
+            _t0 = time.time()
             self._sync_model_code_if_needed(config_path, checkpoint_path)
+            _t("_sync_model_code_if_needed DONE (%.1fs)" % (time.time() - _t0))
 
             model_path = os.path.join(checkpoint_dir, config_path)
+            _t("_load_main_model_from_checkpoint START (path=%s)" % model_path)
+            _t0 = time.time()
             self._load_main_model_from_checkpoint(
                 model_checkpoint_path=model_path,
                 device=resolved_device,
@@ -142,21 +159,33 @@ class InitServiceOrchestratorMixin:
                 compile_model=normalized_compile,
                 quantization=self.quantization,
             )
+            _t("_load_main_model_from_checkpoint DONE (%.1fs)" % (time.time() - _t0))
+
+            _t("_load_vae_model START")
+            _t0 = time.time()
             vae_path = self._load_vae_model(
                 checkpoint_dir=checkpoint_dir,
                 device=resolved_device,
                 compile_model=normalized_compile,
             )
+            _t("_load_vae_model DONE (%.1fs)" % (time.time() - _t0))
+
+            _t("_load_text_encoder_and_tokenizer START")
+            _t0 = time.time()
             text_encoder_path = self._load_text_encoder_and_tokenizer(
                 checkpoint_dir=checkpoint_dir,
                 device=resolved_device,
             )
+            _t("_load_text_encoder_and_tokenizer DONE (%.1fs)" % (time.time() - _t0))
 
+            _t("_initialize_mlx_backends START")
+            _t0 = time.time()
             mlx_dit_status, mlx_vae_status = self._initialize_mlx_backends(
                 device=resolved_device,
                 use_mlx_dit=use_mlx_dit,
                 mlx_compile_requested=mlx_compile_requested,
             )
+            _t("_initialize_mlx_backends DONE (%.1fs)" % (time.time() - _t0))
 
             status_msg = self._build_initialize_status_message(
                 device=resolved_device,

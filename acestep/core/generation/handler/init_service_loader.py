@@ -1,11 +1,20 @@
 """Checkpoint and model-loading helpers for service initialization."""
 
 import importlib
+import logging
 import os
+import time
 from typing import Optional
 
 import torch
 from loguru import logger
+
+_root_log = logging.getLogger()
+
+
+def _t(label):
+    """Emit a timing marker via the root logger (shows in serving logs)."""
+    _root_log.warning("[TIMING:loader] %s at %.3f", label, time.time())
 
 from acestep import gpu_config
 from .init_service_loader_components import InitServiceLoaderComponentsMixin
@@ -122,12 +131,29 @@ class InitServiceLoaderMixin(InitServiceLoaderComponentsMixin):
         quantization: Optional[str],
     ) -> str:
         """Load DiT, apply compile/quantization options, and return selected attention backend."""
+        _t("DiT: import AutoModel START")
+        _t0 = time.time()
         from transformers import AutoModel
+        _t("DiT: import AutoModel DONE (%.1fs)" % (time.time() - _t0))
 
         if not os.path.exists(model_checkpoint_path):
             raise FileNotFoundError(f"ACE-Step V1.5 checkpoint not found at {model_checkpoint_path}")
 
+        # List checkpoint contents for diagnostics
+        try:
+            contents = os.listdir(model_checkpoint_path)
+            sizes = {}
+            for f in contents:
+                fp = os.path.join(model_checkpoint_path, f)
+                if os.path.isfile(fp):
+                    sizes[f] = os.path.getsize(fp)
+            _t("DiT: checkpoint files: %s" % sizes)
+        except Exception:
+            pass
+
         if torch.cuda.is_available():
+            _t("DiT: CUDA cleanup START")
+            _t0 = time.time()
             if getattr(self, "model", None) is not None:
                 del self.model
                 self.model = None
@@ -140,14 +166,11 @@ class InitServiceLoaderMixin(InitServiceLoaderComponentsMixin):
                     "Continuing with fresh load attempt.",
                     exc,
                 )
+            _t("DiT: CUDA cleanup DONE (%.1fs)" % (time.time() - _t0))
 
         if use_flash_attention and self.is_flash_attention_available(device):
             attn_implementation = "flash_attention_2"
         elif device == "cuda" and not gpu_config.cuda_supports_bfloat16():
-            # Pre-Ampere GPUs (compute capability < 8.0) run in float16 which
-            # can overflow in SDPA's fused softmax with longer sequences,
-            # producing NaN/Inf latents (see issues #924, #927).  Eager
-            # attention upcasts to float32 for softmax, avoiding the overflow.
             logger.info(
                 "[initialize_service] Pre-Ampere CUDA detected: using eager "
                 "attention for float16 numerical stability."
@@ -167,10 +190,14 @@ class InitServiceLoaderMixin(InitServiceLoaderComponentsMixin):
         if "eager" not in attn_candidates:
             attn_candidates.append("eager")
 
+        _t("DiT: attn_candidates=%s" % attn_candidates)
+
         last_attn_error = None
         self.model = None
         for candidate in attn_candidates:
             try:
+                _t("DiT: AutoModel.from_pretrained START (attn=%s)" % candidate)
+                _t0 = time.time()
                 logger.info(f"[initialize_service] Attempting to load model with attention implementation: {candidate}")
                 self.model = AutoModel.from_pretrained(
                     model_checkpoint_path,
@@ -178,9 +205,11 @@ class InitServiceLoaderMixin(InitServiceLoaderComponentsMixin):
                     attn_implementation=candidate,
                     dtype=self.dtype,
                 )
+                _t("DiT: AutoModel.from_pretrained DONE (%.1fs, attn=%s)" % (time.time() - _t0, candidate))
                 attn_implementation = candidate
                 break
             except Exception as exc:
+                _t("DiT: AutoModel.from_pretrained FAILED (%.1fs, attn=%s): %s" % (time.time() - _t0, candidate, exc))
                 last_attn_error = exc
                 logger.warning(f"[initialize_service] Failed to load model with {candidate}: {exc}")
 
@@ -194,6 +223,8 @@ class InitServiceLoaderMixin(InitServiceLoaderComponentsMixin):
         self._sync_alignment_config()
         self._apply_cuda_bool_argsort_workaround()
 
+        _t("DiT: .to(device=%s) START" % device)
+        _t0 = time.time()
         if not self.offload_to_cpu:
             self.model = self.model.to(device).to(self.dtype)
         elif not self.offload_dit_to_cpu:
@@ -201,17 +232,31 @@ class InitServiceLoaderMixin(InitServiceLoaderComponentsMixin):
             self.model = self.model.to(device).to(self.dtype)
         else:
             self.model = self.model.to("cpu").to(self.dtype)
+        _t("DiT: .to(device) DONE (%.1fs)" % (time.time() - _t0))
+
         self.model.eval()
 
         if compile_model:
+            _t("DiT: torch.compile START")
+            _t0 = time.time()
             self._ensure_len_for_compile(self.model, "model")
             self.model = torch.compile(self.model)
+            _t("DiT: torch.compile DONE (%.1fs)" % (time.time() - _t0))
         self._apply_dit_quantization(quantization)
 
+        _t("DiT: load silence_latent START")
+        _t0 = time.time()
         silence_latent_path = os.path.join(model_checkpoint_path, "silence_latent.pt")
         if not os.path.exists(silence_latent_path):
             raise FileNotFoundError(f"Silence latent not found at {silence_latent_path}")
         self.silence_latent = torch.load(silence_latent_path, weights_only=True).transpose(1, 2)
         silence_latent_device = "cpu" if self.offload_to_cpu and self.offload_dit_to_cpu else device
         self.silence_latent = self.silence_latent.to(silence_latent_device).to(self.dtype)
+        _t("DiT: load silence_latent DONE (%.1fs)" % (time.time() - _t0))
+
+        if torch.cuda.is_available():
+            _t("DiT: GPU memory: %.1f GB allocated, %.1f GB reserved" % (
+                torch.cuda.memory_allocated() / 1e9,
+                torch.cuda.memory_reserved() / 1e9,
+            ))
         return attn_implementation
