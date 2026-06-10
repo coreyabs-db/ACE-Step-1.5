@@ -16,6 +16,91 @@ def _t(label):
     """Emit a timing marker via the root logger (shows in serving logs)."""
     _root_log.warning("[TIMING:loader] %s at %.3f", label, time.time())
 
+
+def _fast_load_dit(model_checkpoint_path, dtype, device, attn_implementation):
+    """Fast DiT load via init_empty_weights + direct safetensors.
+
+    The default ``AutoModel.from_pretrained`` path spends ~200s on a ~5 GB
+    checkpoint here — diagnostics showed the bytes can be moved in ~12 s
+    end-to-end. The 16x gap is Python/transformers per-tensor overhead.
+    This path builds the model on meta tensors, reads weights with
+    ``safetensors.torch.load_file`` (effectively free), and assigns them
+    in one ``load_state_dict`` call.
+
+    Raises on failure so the caller can fall back to the slow path.
+    """
+    from accelerate import init_empty_weights
+    from safetensors.torch import load_file
+    from transformers import AutoConfig, AutoModel
+
+    _t("DiT[fast]: AutoConfig.from_pretrained START")
+    _t0 = time.time()
+    config = AutoConfig.from_pretrained(model_checkpoint_path, trust_remote_code=True)
+    _t("DiT[fast]: AutoConfig.from_pretrained DONE (%.1fs)" % (time.time() - _t0))
+
+    _t("DiT[fast]: from_config(meta) START")
+    _t0 = time.time()
+    with init_empty_weights():
+        model = AutoModel.from_config(
+            config,
+            trust_remote_code=True,
+            attn_implementation=attn_implementation,
+        )
+    _t("DiT[fast]: from_config(meta) DONE (%.1fs)" % (time.time() - _t0))
+
+    safetensors_path = os.path.join(model_checkpoint_path, "model.safetensors")
+    _t("DiT[fast]: load_file START")
+    _t0 = time.time()
+    state = load_file(safetensors_path, device="cpu")
+    _t("DiT[fast]: load_file DONE (%.1fs, tensors=%d)" % (time.time() - _t0, len(state)))
+
+    _t("DiT[fast]: state_dict to %s/%s START" % (device, dtype))
+    _t0 = time.time()
+    state = {k: v.to(device=device, dtype=dtype) for k, v in state.items()}
+    if device == "cuda":
+        torch.cuda.synchronize()
+    _t("DiT[fast]: state_dict to %s/%s DONE (%.1fs)" % (device, dtype, time.time() - _t0))
+
+    _t("DiT[fast]: load_state_dict(assign=True) START")
+    _t0 = time.time()
+    missing, unexpected = model.load_state_dict(state, strict=False, assign=True)
+    _t("DiT[fast]: load_state_dict DONE (%.1fs, missing=%d, unexpected=%d)" % (
+        time.time() - _t0, len(missing), len(unexpected)
+    ))
+    if missing:
+        logger.warning("[fast_load_dit] missing keys: %s", missing[:5])
+    if unexpected:
+        logger.warning("[fast_load_dit] unexpected keys: %s", unexpected[:5])
+
+    # Some buffers (e.g. RoPE freqs, non-persistent) may not be in the
+    # checkpoint and are still on meta after load_state_dict(assign=True).
+    # Materialize them so .eval() / forward don't trip on meta tensors.
+    _t("DiT[fast]: materialize remaining meta tensors START")
+    _t0 = time.time()
+    n_materialized = 0
+    for name, param in list(model.named_parameters()):
+        if param.is_meta:
+            real = torch.empty_like(param, device=device, dtype=dtype)
+            # walk to parent module and replace
+            parent = model
+            *path, leaf = name.split(".")
+            for p in path:
+                parent = getattr(parent, p)
+            parent._parameters[leaf] = torch.nn.Parameter(real, requires_grad=param.requires_grad)
+            n_materialized += 1
+    for name, buf in list(model.named_buffers()):
+        if buf.is_meta:
+            real = torch.empty_like(buf, device=device, dtype=buf.dtype)
+            parent = model
+            *path, leaf = name.split(".")
+            for p in path:
+                parent = getattr(parent, p)
+            parent._buffers[leaf] = real
+            n_materialized += 1
+    _t("DiT[fast]: materialize meta DONE (%.1fs, n=%d)" % (time.time() - _t0, n_materialized))
+
+    return model
+
 from acestep import gpu_config
 from .init_service_loader_components import InitServiceLoaderComponentsMixin
 
@@ -194,7 +279,32 @@ class InitServiceLoaderMixin(InitServiceLoaderComponentsMixin):
 
         last_attn_error = None
         self.model = None
+        fast_load_enabled = os.environ.get("ACESTEP_FAST_LOAD") == "1"
+        target_device_for_fast = device if device == "cuda" else "cpu"
         for candidate in attn_candidates:
+            # Fast path: init_empty_weights + direct safetensors. Gated by env
+            # var, falls back to from_pretrained on any failure. See
+            # _fast_load_dit() docstring for rationale.
+            if fast_load_enabled:
+                try:
+                    _t("DiT: fast_load START (attn=%s)" % candidate)
+                    _t0 = time.time()
+                    self.model = _fast_load_dit(
+                        model_checkpoint_path,
+                        dtype=self.dtype,
+                        device=target_device_for_fast,
+                        attn_implementation=candidate,
+                    )
+                    _t("DiT: fast_load DONE (%.1fs, attn=%s)" % (time.time() - _t0, candidate))
+                    attn_implementation = candidate
+                    break
+                except Exception as exc:
+                    _t("DiT: fast_load FAILED (%.1fs, attn=%s): %s — falling back" % (
+                        time.time() - _t0, candidate, exc
+                    ))
+                    logger.warning(f"[initialize_service] fast_load failed for {candidate}: {exc}")
+                    self.model = None
+
             try:
                 _t("DiT: AutoModel.from_pretrained START (attn=%s)" % candidate)
                 _t0 = time.time()
