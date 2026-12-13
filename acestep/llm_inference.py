@@ -24,6 +24,7 @@ from transformers.generation.logits_process import (
 )
 from acestep.llm_backend_compat import get_vllm_preflight_warning
 from acestep.constrained_logits_processor import MetadataConstrainedLogitsProcessor
+from acestep.tokenizer_cache import load_tokenizer_cache
 from acestep.constants import DEFAULT_LM_INSTRUCTION, DEFAULT_LM_UNDERSTAND_INSTRUCTION, DEFAULT_LM_INSPIRED_INSTRUCTION, DEFAULT_LM_REWRITE_INSTRUCTION, DURATION_MIN, DURATION_MAX
 from acestep.gpu_config import get_lm_gpu_memory_ratio, get_gpu_memory_gb, get_lm_model_size, get_global_gpu_config
 
@@ -585,10 +586,16 @@ class LLMHandler:
                 torch.cuda.empty_cache()
                 torch.cuda.synchronize()
 
-            logger.info("loading 5Hz LM tokenizer... it may take 80~90s")
             start_time = time.time()
-            # TODO: load tokenizer too slow, not found solution yet
-            llm_tokenizer = AutoTokenizer.from_pretrained(full_lm_model_path, use_fast=True)
+            llm_tokenizer = None
+            if os.environ.get("ACESTEP_FAST_LOAD") == "1":
+                # from_pretrained is quadratic in this tokenizer's 65k added special
+                # tokens; use the prebuilt cache when it matches the runtime.
+                # See acestep/tokenizer_cache.py.
+                llm_tokenizer = load_tokenizer_cache(full_lm_model_path, use_fast=True)
+            if llm_tokenizer is None:
+                logger.info("loading 5Hz LM tokenizer... it may take 80~90s")
+                llm_tokenizer = AutoTokenizer.from_pretrained(full_lm_model_path, use_fast=True)
             logger.info(f"5Hz LM tokenizer loaded successfully in {time.time() - start_time:.2f} seconds")
             self.llm_tokenizer = llm_tokenizer
 

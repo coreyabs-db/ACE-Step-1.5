@@ -180,6 +180,11 @@ class MetadataConstrainedLogitsProcessor(LogitsProcessor):
         self.user_field_token_queue: List[int] = []
         self.current_user_field: Optional[str] = None  # Current field being injected
         
+        # Decode the whole vocabulary once for the two vocab scans below
+        # (_precompute_audio_code_tokens, _precompute_char_token_mapping).
+        # Dropped at the end of __init__; None means per-token decode.
+        self._vocab_decode_table: Optional[List[str]] = self._build_vocab_decode_table()
+
         # Pre-compute token IDs for efficiency
         self._precompute_tokens()
 
@@ -258,7 +263,43 @@ class MetadataConstrainedLogitsProcessor(LogitsProcessor):
         
         # State transitions
         self._build_state_transitions()
-    
+
+        # Only needed by the init-time vocab scans; don't keep ~217k strings around.
+        del self._vocab_decode_table
+
+    def _build_vocab_decode_table(self) -> Optional[List[str]]:
+        """Decode every token id once with the Rust batch decoder.
+
+        The two init-time vocab scans call ``tokenizer.decode([id])`` for every
+        id (~217k for the 5Hz LM). ``decode_batch`` on the backing Rust
+        tokenizer returns the same strings (verified identical for every id of
+        the 5Hz LM vocabulary) without per-call Python overhead.
+
+        Gated by ``ACESTEP_FAST_LOAD=1``. Returns ``None`` (per-token decode)
+        when disabled, for slow tokenizers, or if the batch decode fails.
+        """
+        if os.environ.get("ACESTEP_FAST_LOAD") != "1":
+            return None
+        backend = getattr(self.tokenizer, "_tokenizer", None)
+        if backend is None or not hasattr(backend, "decode_batch"):
+            return None
+        try:
+            table = backend.decode_batch([[i] for i in range(len(self.tokenizer))], skip_special_tokens=False)
+            # Mirror PreTrainedTokenizerFast._decode post-processing.
+            if getattr(self.tokenizer, "clean_up_tokenization_spaces", False):
+                table = [self.tokenizer.clean_up_tokenization(text) for text in table]
+            return list(table)
+        except Exception as exc:
+            logger.warning(f"Batch vocab decode failed ({exc}); using per-token decode")
+            return None
+
+    def _decode_token_id(self, token_id: int) -> str:
+        """``tokenizer.decode([token_id])``, served from the init-time table when available."""
+        table = getattr(self, "_vocab_decode_table", None)
+        if table is not None:
+            return table[token_id]
+        return self.tokenizer.decode([token_id])
+
     def _get_next_field_state(self, current_field: str) -> Optional[FSMState]:
         """
         Get the next field state. Always returns the next field's NAME state,
@@ -558,7 +599,7 @@ class MetadataConstrainedLogitsProcessor(LogitsProcessor):
         # Iterate through vocabulary to find audio code tokens
         for token_id in range(self.vocab_size):
             try:
-                token_text = self.tokenizer.decode([token_id])
+                token_text = self._decode_token_id(token_id)
                 match = audio_code_pattern.match(token_text)
                 if match:
                     # Extract code value from token text
@@ -1092,7 +1133,7 @@ class MetadataConstrainedLogitsProcessor(LogitsProcessor):
         # For each token in vocabulary, get its decoded text
         for token_id in range(self.vocab_size):
             try:
-                text = self.tokenizer.decode([token_id])
+                text = self._decode_token_id(token_id)
                 
                 if not text:
                     continue
